@@ -1,0 +1,52 @@
+name: Codex Reset Monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
+
+concurrency:
+  group: codex-reset-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore monitor state
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: codex-reset-state
+          path: .remote-state
+
+      - name: Prepare private configuration
+        env:
+          CODEX_BOT_TOKEN: ${{ secrets.CODEX_BOT_TOKEN }}
+          CODEX_CHAT_ID: ${{ secrets.CODEX_CHAT_ID }}
+        run: |
+          test -n "$CODEX_BOT_TOKEN" && test -n "$CODEX_CHAT_ID"
+          mkdir -p "$HOME/.config/codex-notify"
+          umask 077
+          printf '%s' "$CODEX_BOT_TOKEN" > "$HOME/.config/codex-notify/token"
+          printf '%s' "$CODEX_CHAT_ID" > "$HOME/.config/codex-notify/chat_id"
+
+      - name: Run one monitor cycle
+        env:
+          CODEX_RESET_STATE: ${{ github.workspace }}/.remote-state/state.json
+          SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+        run: python3 tools/codex_reset_monitor.py --once
+
+      - name: Save monitor state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-reset-state
+          path: .remote-state/state.json
+          retention-days: 90
+          overwrite: true
