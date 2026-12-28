@@ -3,23 +3,31 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import datetime as dt
 import html
 import json
 import logging
 import os
 from pathlib import Path
-import random
 import re
+import select
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LOG = logging.getLogger("codex-reset-monitor")
 TZ = ZoneInfo("Asia/Kamchatka")
-PST = ZoneInfo("America/Los_Angeles")
+PST = dt.timezone(dt.timedelta(hours=-8), "PST")
+CHECK_INTERVAL = 300
+DAILY_HOUR = 11
+LIMIT_MAX_AGE = dt.timedelta(minutes=15)
+CODEX_APP = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = Path.home() / ".config/codex-notify"
 STATE = Path(os.environ.get("CODEX_RESET_STATE", ROOT / ".local/codex-reset-state.json"))
@@ -44,7 +52,8 @@ def utcnow():
 
 def parse_time(value):
     try:
-        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
     except (AttributeError, ValueError):
         return None
 
@@ -86,9 +95,9 @@ def send(text, token, chat_id):
 def load_state(path=STATE):
     try:
         return json.loads(path.read_text())
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return {"seen": [], "offset": 0, "daily": None, "forecast_key": None,
-                "last_check": None, "errors": {}, "snapshot": {}}
+                "last_check": None, "errors": {}, "snapshot": {}, "seen_posts": []}
 
 
 def save_state(state, path=STATE):
@@ -137,115 +146,263 @@ def plus_scope(text):
 
 
 def confirmed_events(data):
-    """Require a landed observation from two independent trackers for one source post."""
+    """Match two independent landed observations of the same global source post."""
     second = whenreset_events(data.get("whenreset", {}))
     out = []
     for event in data.get("timeline", {}).get("events", []):
         if event.get("group") != "reset" or event.get("banked_grant"):
             continue
-        if event.get("announcement_state") != "announced":
+        if event.get("announcement_state") != "announced" or event.get("observation_result") != "reset_observed":
             continue
-        if event.get("observation_result") != "reset_observed":
+        source = post_link(event.get("url"))
+        if not source:
             continue
-        source = event.get("url", "")
-        if not source.startswith("https://x.com/"):
-            continue
-        match = next((e for e in second if source in event_sources(e) and
-                      (e.get("landedAt") or e.get("landed_at")) and
+        match = next((e for e in second if source in {post_link(url) for url in event_sources(e)} and
+                      parse_time(e.get("landedAt") or e.get("landed_at")) and
                       "banked" not in str(e.get("type", "")).lower()), None)
-        if match:
-            out.append({"id": str(event.get("id")), "url": source,
-                        "time": match.get("landedAt") or match.get("landed_at"),
-                        "plus": plus_scope(" ".join([str(event.get("summary", "")),
-                                                  str(match.get("scope", ""))]))})
+        if not match:
+            continue
+        scope = str(event.get("scope", "")).lower()
+        observed_scope = str(match.get("scope", "")).lower()
+        # A global event covers service-wide resets, even if a Plus claim is absent.
+        if scope not in {"global", "all", "all users"} and observed_scope not in {"global", "all", "all users"}:
+            continue
+        if scope in {"pro", "pro only", "individual", "banked"} or observed_scope in {"pro", "pro only", "individual", "banked"}:
+            continue
+        out.append({"id": str(event.get("id") or source), "url": source,
+                    "time": match.get("landedAt") or match.get("landed_at"),
+                    "plus": plus_scope(" ".join([str(event.get("summary", "")), str(match.get("scope", ""))]))})
     return out
 
 
-def forecast_key(data):
-    f = data.get("forecast", {})
-    p = f.get("probabilities", {})
-    signal = f.get("official_signal") or {}
-    # Avoid a message for each small numerical fluctuation.
-    return json.dumps([round((p.get("rounded_24h") or 0) / 10) * 10,
-                       round((p.get("rounded_48h") or 0) / 10) * 10,
-                       signal.get("tweet_id"), signal.get("signal_tier")])
-
-
-def probability_bar(value, width=12):
+def post_link(url):
+    if not isinstance(url, str):
+        return None
     try:
-        n = max(0, min(width, round(float(value) / 100 * width)))
-        return "█" * n + "░" * (width - n)
-    except (TypeError, ValueError):
-        return "░" * width
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    match = re.fullmatch(r"/([A-Za-z0-9_]+)/status/(\d+)/?", parsed.path)
+    if parsed.scheme == "https" and parsed.netloc == "x.com" and match:
+        return f"https://x.com/{match.group(1).lower()}/status/{match.group(2)}"
+    return None
 
 
 def announced_deadline(forecast):
     signal = forecast.get("official_signal") or {}
     text = str(signal.get("summary", ""))
     match = re.search(r"(?:by|до)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*PST", text, re.I)
-    if not match or not signal.get("at"):
+    announced = parse_time(signal.get("at"))
+    if not match or not announced or not post_link(signal.get("url")):
         return None
-    announced = parse_time(signal["at"])
-    if not announced:
-        return None
-    hour = int(match.group(1)) % 12 + (12 if match.group(3).lower() == "pm" else 0)
+    hour = int(match.group(1))
     minute = int(match.group(2) or 0)
+    if not 1 <= hour <= 12 or not 0 <= minute < 60:
+        return None
+    hour = hour % 12 + (12 if match.group(3).lower() == "pm" else 0)
     local_date = announced.astimezone(PST).date()
     if re.search(r"\btomorrow\b|\bзавтра\b", text, re.I):
         local_date += dt.timedelta(days=1)
-    return dt.datetime.combine(local_date, dt.time(hour, minute), PST).astimezone(TZ)
+    return dt.datetime.combine(local_date, dt.time(hour, minute), PST)
 
 
-def report(data, errors, checked_at):
-    f = data.get("forecast", {})
-    p = f.get("probabilities", {})
-    confirmed = confirmed_events(data)
-    latest = confirmed[0] if confirmed else None
-    signal = f.get("official_signal") or {}
-    lines = ["<b>CODEX MONITOR</b>", "━━━━━━━━━━━━━━━━", ""]
-    window = f.get("time_window") or {}
-    official_deadline = announced_deadline(f)
-    if official_deadline or window.get("start_hour") is not None:
-        now = parse_time(checked_at) or utcnow()
-        local = now.astimezone(TZ)
-        target = official_deadline or local.replace(hour=int(window["start_hour"]), minute=0, second=0, microsecond=0)
-        if target <= local:
-            target += dt.timedelta(days=1)
-        remaining = target - local
-        status = "СБРОС АНОНСИРОВАН" if official_deadline else "СЛЕДУЮЩЕЕ ВОЗМОЖНОЕ ОКНО"
-        prefix = "До " if official_deadline else ""
-        lines.append(f"<b>{status}</b>\n<b>{prefix}{target.strftime('%d.%m')} {target.strftime('%H:%M')}</b> по Камчатке\n"
-                     f"Осталось {remaining.days}д {remaining.seconds//3600:02d}ч {(remaining.seconds//60)%60:02d}м")
-    else:
-        lines.append("<b>ВРЕМЯ СЛЕДУЮЩЕГО СБРОСА</b>\nПрогноз отсутствует")
-    if p and not official_deadline:
-        lines.append(f"\n24 ЧАСА  {probability_bar(p.get('rounded_24h'))}  {p.get('rounded_24h')}%\n"
-                     f"48 ЧАСОВ {probability_bar(p.get('rounded_48h'))}  {p.get('rounded_48h')}%")
-    elif not official_deadline:
-        lines.append("\n24 ЧАСА  ░░░░░░░░░░░░  нет данных\n48 ЧАСОВ ░░░░░░░░░░░░  нет данных")
-    elif (f.get("official_signal") or {}).get("url"):
-        lines.append(f"\nПервоисточник: <a href=\"{signal['url']}\">официальный анонс</a>")
-    lines.append("\n━━━━━━━━━━━━━━━━")
-    lines.append("Последний известный сброс: " +
-              (f"{shown_time(latest['time'])}" if latest else
-              "нет достоверных данных"))
-    plus_confirmed = bool(latest and latest.get("plus") == "Plus подтверждён")
-    lines.append("Сброс для Plus: " + ("подтверждён" if plus_confirmed else "не подтверждён"))
-    labels = {"openai_help": "OpenAI Help", "openai_status": "OpenAI Status", "tracker": "Codex Reset", "whenreset": "WhenReset"}
+def forecast_window(forecast, now):
+    window = forecast.get("time_window") or {}
+    try:
+        start_hour, end_hour = window["start_hour"], window["end_hour"]
+        if type(start_hour) is not int or type(end_hour) is not int:
+            return None
+        if not 0 <= start_hour < 24 or not 0 <= end_hour < 24 or start_hour == end_hour:
+            return None
+        zone = ZoneInfo(window["timezone"])
+        local = now.astimezone(zone)
+        start = dt.datetime.combine(local.date(), dt.time(start_hour), zone)
+        end = dt.datetime.combine(local.date(), dt.time(end_hour), zone)
+        if end <= start:
+            end += dt.timedelta(days=1)
+        if local < start and local < end - dt.timedelta(days=1):
+            # Overnight window that started yesterday is still running.
+            start -= dt.timedelta(days=1)
+            end -= dt.timedelta(days=1)
+        if local >= end:
+            start += dt.timedelta(days=1)
+            end += dt.timedelta(days=1)
+        return start, end
+    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
+        return None
+
+
+def duration(target, now, *, days=False):
+    if target is None:
+        return "недоступно"
+    seconds = (target - now).total_seconds()
+    if seconds <= 0:
+        return "срок прошёл, требуется повторная проверка"
+    minutes = int(seconds + 59) // 60
+    hours, minute = divmod(minutes, 60)
+    if days:
+        day, hour = divmod(hours, 24)
+        return f"{day} д {hour} ч {minute:02d} мин"
+    return f"{hours} ч {minute:02d} мин"
+
+
+def normalize_personal_limits(payload, checked_at):
+    buckets = payload.get("rateLimitsByLimitId") or {}
+    snapshot = buckets.get("codex") or (payload.get("rateLimits") if not buckets else None)
+    if not isinstance(snapshot, dict):
+        return {"checked_at": checked_at, "windows": {}}
+    windows = {}
+    for name in ("primary", "secondary"):
+        window = snapshot.get(name)
+        if not isinstance(window, dict):
+            continue
+        length = window.get("windowDurationMins")
+        used = window.get("usedPercent")
+        if length not in (300, 10080) or type(used) is not int or not 0 <= used <= 100:
+            continue
+        reset = window.get("resetsAt")
+        reset_time = None
+        if type(reset) is int and reset > 0:
+            try:
+                reset_time = dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()
+            except (ValueError, OverflowError, OSError):
+                pass
+        windows[str(length)] = {"remaining": 100 - used, "resets_at": reset_time}
+    return {"checked_at": checked_at, "windows": windows}
+
+
+def read_personal_limits(now=utcnow):
+    """Only use the authenticated Codex app-server read method; never read auth files."""
+    checked_at = now().isoformat()
+    unavailable = {"checked_at": checked_at, "windows": {}}
+    executable = str(CODEX_APP) if CODEX_APP.is_file() else shutil.which("codex")
+    if not executable:
+        return unavailable
+    proc = None
+    try:
+        proc = subprocess.Popen([executable, "app-server", "--stdio"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        deadline = time.monotonic() + 12
+        buffer = b""
+
+        def write(message):
+            proc.stdin.write((json.dumps(message) + "\n").encode())
+            proc.stdin.flush()
+
+        def response(request_id):
+            nonlocal buffer
+            while time.monotonic() < deadline:
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    try:
+                        result = json.loads(line)
+                    except ValueError:
+                        continue
+                    if result.get("id") == request_id:
+                        return result.get("result")
+                wait = max(0, deadline - time.monotonic())
+                if not select.select([proc.stdout], [], [], wait)[0]:
+                    break
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                buffer += chunk
+            return None
+
+        write({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": "codex-reset-monitor", "version": "1.1"}}})
+        if response(1) is None:
+            return unavailable
+        write({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        write({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": None})
+        result = response(2)
+        if isinstance(result, dict):
+            return normalize_personal_limits(result, now().isoformat())
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+    return unavailable
+
+
+def report(data, errors, checked_at, personal=None, now=None):
+    now = now or utcnow()
+    local = now.astimezone(TZ)
+    forecast = data.get("forecast", {})
+    events = sorted(confirmed_events(data), key=lambda event: parse_time(event["time"]) or dt.datetime.min.replace(tzinfo=dt.timezone.utc), reverse=True)
+    latest = next((event for event in events if parse_time(event["time"]) and parse_time(event["time"]) <= now), None)
     fetched = data.get("_source_fetched_at", {})
-    status = "".join("🟢" if name in data and name not in errors else "🔴" for name in labels)
-    lines.append(f"Источники: {status} {sum(name in data and name not in errors for name in labels)}/4")
-    for name, label in labels.items():
-        if name in errors:
-            lines.append(f"{label}: устаревшие сохранённые данные")
-        elif name in fetched:
-            lines.append(f"{label}: получен {html.escape(shown_time(fetched[name]))}")
-    freshness = "свежие данные" if not errors else f"сохранённые данные на {shown_time(checked_at)}"
-    lines.append(f"Актуальность данных: {html.escape(freshness)}")
-    lines.append(f"Обновлено: {html.escape(shown_time(checked_at))}")
-    lines.append("⚠️ Анонс не означает фактическое восстановление лимитов.")
-    if errors:
-        lines.append("Недоступны: " + ", ".join(html.escape(x) for x in errors))
+    fetched_forecast = parse_time(fetched.get("forecast"))
+    fresh_forecast = ("forecast" not in errors and fetched_forecast is not None and
+                      dt.timedelta(0) <= now - fetched_forecast <= LIMIT_MAX_AGE)
+    signal = forecast.get("official_signal") or {}
+    deadline = announced_deadline(forecast) if fresh_forecast else None
+    window = forecast_window(forecast, now) if fresh_forecast else None
+    status, date, remaining, plus, source = "⚪ неизвестен", "неизвестно", "недоступно", "неизвестно", "нет подтверждённых данных"
+    if deadline and deadline > now:
+        status = "🟡 анонсирован (по данным трекера; первоисточник не проверен)"
+        date = "до " + deadline.astimezone(TZ).strftime("%d.%m.%Y %H:%M")
+        remaining = duration(deadline, now, days=True)
+        plus = "не подтверждено для этого анонса"
+        source = f'<a href="{html.escape(post_link(signal["url"]), quote=True)}">публичное сообщение</a> · Codex Reset (независимый трекер)'
+    elif window:
+        start, end = window
+        status = "🟡 прогноз (ориентировочное окно, не дата сброса)"
+        date = f'{start.astimezone(TZ):%d.%m.%Y %H:%M} – {end.astimezone(TZ):%d.%m.%Y %H:%M}'
+        remaining = duration(start, now, days=True) + " до начала окна" if start > now else "окно уже началось"
+        plus = "не подтверждено для прогноза"
+        source = '<a href="https://codex-reset.com/">Codex Reset</a> (независимый прогноз)'
+    elif latest:
+        status = "🟢 подтверждён (последнее наблюдение двух трекеров)"
+        date = shown_time(latest["time"])
+        remaining = "событие уже произошло; следующий срок неизвестен"
+        plus = latest["plus"]
+        source = f'<a href="{html.escape(post_link(latest["url"]), quote=True)}">публичное сообщение</a> · Codex Reset + WhenReset'
+    lines = ["<b>📊 CODEX — ЕЖЕДНЕВНАЯ СВОДКА</b>", "━━━━━━━━━━━━━━━━",
+             f"📅 {local:%d.%m.%Y, %H:%M} Камчатка (UTC+12)", "",
+             "<b>🔄 ГЛОБАЛЬНЫЙ СБРОС</b>", "",
+             f"Статус: {html.escape(status)}", f"Дата и время: {html.escape(date)}",
+             f"Осталось: {html.escape(remaining)}", f"Подтверждение для Plus: {html.escape(plus)}", f"Источник: {source}"]
+    if latest and not status.startswith("🟢"):
+        lines.append(f"Последний подтверждённый трекерами: {shown_time(latest['time'])} · {html.escape(latest['plus'])}")
+    lines.append(f"Последняя проверка: {shown_time(checked_at)}")
+    for name, label in {"timeline": "Codex Reset · история", "forecast": "Codex Reset · прогноз", "whenreset": "WhenReset", "status": "OpenAI Status"}.items():
+        stamp = fetched.get(name)
+        fetched_time = parse_time(stamp)
+        fresh_source = (name not in errors and fetched_time is not None and
+                        dt.timedelta(0) <= now - fetched_time <= LIMIT_MAX_AGE)
+        lines.append(f"{'🟢' if fresh_source else '🔴'} {label}: {shown_time(stamp)}" +
+                     (" (сохранённые данные)" if stamp and not fresh_source else ""))
+    lines.extend(["", "━━━━━━━━━━━━━━━━", "<b>📈 ПЕРСОНАЛЬНЫЕ ЛИМИТЫ</b>", ""])
+    personal = personal or {}
+    personal_stamp = parse_time(personal.get("checked_at"))
+    fresh = personal_stamp is not None and dt.timedelta(0) <= now - personal_stamp <= LIMIT_MAX_AGE
+    for length, label in ((300, "Пятичасовой лимит"), (10080, "Недельный лимит")):
+        item = personal.get("windows", {}).get(str(length), {}) if fresh else {}
+        target = parse_time(item.get("resets_at"))
+        value = item.get("remaining")
+        if target and target <= now:
+            value = None
+        percent = f"{value}%" if type(value) is int and 0 <= value <= 100 else "недоступно"
+        recovery = duration(target, now, days=length == 10080)
+        if personal.get("test_hidden"):
+            percent = recovery = "скрыто в тесте"
+        lines.extend([f"<b>{label}</b>", f"Осталось: {percent}",
+                      f"Восстановление через: {recovery}", ""])
+    account_source = "скрыты в тесте" if personal.get("test_hidden") else (
+        "Codex app-server" if fresh and personal.get("windows") else "недоступны")
+    lines.extend([f"Данные аккаунта: {account_source}",
+                  f"Последняя проверка: {shown_time(personal.get('checked_at'))}",
+                  "━━━━━━━━━━━━━━━━", "🕚 Следующая сводка: завтра в 11:00" if local.hour >= DAILY_HOUR else "🕚 Следующая сводка: сегодня в 11:00"])
     return "\n".join(lines)
 
 
@@ -261,7 +418,7 @@ def command_text(command, state):
                 f"Последняя проверка: {html.escape(shown_time(state.get('last_check')))}\n"
                 f"Ошибки: {html.escape(', '.join(state.get('errors', {})) or 'нет')}\n"
                 "Интервал: 5 минут · сводка: 11:00 Asia/Kamchatka")
-    return report(data, state.get("errors", {}), state.get("last_check"))
+    return report(data, state.get("errors", {}), state.get("last_check"), state.get("personal"))
 
 
 def poll_commands(state, token, chat_id):
@@ -272,12 +429,31 @@ def poll_commands(state, token, chat_id):
         message = update.get("message", {})
         if str(message.get("chat", {}).get("id")) != str(chat_id):
             continue
-        command = (message.get("text") or "").split(maxsplit=1)[0].split("@", 1)[0]
+        words = (message.get("text") or "").split(maxsplit=1)
+        if not words:
+            continue
+        command = words[0].split("@", 1)[0]
         if command in ("/reset", "/sources", "/status"):
             send(command_text(command, state), token, chat_id)
 
 
-def cycle(state, token, chat_id, fetch=fetch_sources, now=utcnow):
+def daily_due(state, now):
+    local = now.astimezone(TZ)
+    return local.hour == DAILY_HOUR and local.minute == 0 and state.get("daily") != local.date().isoformat()
+
+
+def maybe_send_daily(state, token, chat_id, now, state_path):
+    if not daily_due(state, now):
+        return
+    # Persist the reservation before sending. An ambiguous failure cannot duplicate a notification.
+    state["daily"] = now.astimezone(TZ).date().isoformat()
+    save_state(state, state_path)
+    send(report(state.get("snapshot", {}), state.get("errors", {}), state.get("last_check"),
+                state.get("personal"), now), token, chat_id)
+
+
+def cycle(state, token, chat_id, fetch=fetch_sources, now=utcnow,
+          personal_fetch=read_personal_limits, state_path=STATE):
     data, errors = fetch()
     previous = state.get("snapshot", {})
     previous_times = previous.get("_source_fetched_at", {})
@@ -287,73 +463,100 @@ def cycle(state, token, chat_id, fetch=fetch_sources, now=utcnow):
     data.setdefault("_source_fetched_at", {}).update({k: v for k, v in previous_times.items()
                                                        if k not in data.get("_source_fetched_at", {})})
     stamp = now().isoformat()
-    state.update(snapshot=data, errors=errors, last_check=stamp)
+    state.update(snapshot=data, errors=errors, last_check=stamp, personal=personal_fetch())
     first = not state.get("initialized")
     events = confirmed_events(data)
+    seen = state.setdefault("seen", [])
+    posts = state.setdefault("seen_posts", [])
+    # Migrate IDs from the previous monitor without announcing events already delivered.
+    for event in confirmed_events(previous) + events:
+        if event["id"] in seen and event["url"] not in posts:
+            posts.append(event["url"])
     if first:
-        state["seen"] = [e["id"] for e in events]
-        state["forecast_key"] = forecast_key(data)
-        state["initialized"] = True
-    else:
-        for event in reversed(events):
-            if event["id"] not in state["seen"]:
-                send("<b>✅ Подтверждён сброс Codex</b>\n\n"
-                     "Два независимых трекера наблюдают одно событие.\n"
-                     f"🕘 {html.escape(shown_time(event['time']))}\n➕ {html.escape(event['plus'])}\n"
-                     f"🔗 <a href=\"{event['url']}\">Оригинальное сообщение</a>\n"
-                     f"<i>Проверено: {html.escape(shown_time(stamp))}</i>", token, chat_id)
-                state["seen"].append(event["id"])
-                save_state(state)
-        key = forecast_key(data)
-        if data.get("forecast") and key != state.get("forecast_key"):
-            send("Прогноз сброса изменился. Это оценка, а не объявленный срок.\n\n" +
-                 report(data, errors, stamp), token, chat_id)
-            state["forecast_key"] = key
-        deadline = announced_deadline(data.get("forecast", {}))
-        overdue_key = (data.get("forecast", {}).get("official_signal") or {}).get("tweet_id")
-        if deadline and deadline < now() and not events and overdue_key != state.get("overdue_key"):
-            send("<b>⚠️ Подтверждение не получено</b>\n\n"
-                 "Анонсированный срок прошёл, но фактическое восстановление лимитов не подтверждено.\n"
-                 "Мониторинг продолжается.", token, chat_id)
-            state["overdue_key"] = overdue_key
-    local = now().astimezone(TZ)
-    day = local.date().isoformat()
-    if local.hour >= 11 and state.get("daily") != day:
-        send("Ежедневная сводка 11:00 Asia/Kamchatka\n\n" + report(data, errors, stamp), token, chat_id)
-        state["daily"] = day
-    state["seen"] = state["seen"][-200:]
-    save_state(state)
+        if not {"timeline", "whenreset"}.intersection(errors) and "timeline" in data and "whenreset" in data:
+            seen.extend(event["id"] for event in events if event["id"] not in seen)
+            posts.extend(event["url"] for event in events if event["url"] not in posts)
+            state["initialized"] = True
+    elif not {"timeline", "whenreset"}.intersection(errors) and "timeline" in data and "whenreset" in data:
+        for event in sorted(events, key=lambda item: parse_time(item["time"])):
+            if event["id"] in seen or event["url"] in posts or parse_time(event["time"]) > now():
+                continue
+            # Reserve both identifiers before the network call for at-most-once delivery.
+            seen.append(event["id"])
+            posts.append(event["url"])
+            save_state(state, state_path)
+            send("<b>✅ Подтверждён глобальный сброс Codex</b>\n\n"
+                 "Два независимых трекера наблюдают одно событие.\n"
+                 f"🕘 {html.escape(shown_time(event['time']))}\n➕ {html.escape(event['plus'])}\n"
+                 f"🔗 <a href=\"{html.escape(event['url'], quote=True)}\">Публичное сообщение</a>\n"
+                 f"<i>Проверено: {html.escape(shown_time(stamp))}</i>", token, chat_id)
+    save_state(state, state_path)
+
+
+@contextlib.contextmanager
+def exclusive_state(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def seconds_to_next_check(now):
+    # Align to UTC five-minute boundaries; 11:00 in Kamchatka is 23:00 UTC.
+    timestamp = now.timestamp()
+    return CHECK_INTERVAL - timestamp % CHECK_INTERVAL
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", choices=["daily", "reset"], help="send an explicitly labelled test")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--monitor-only", action="store_true", help="record public sources without Telegram or account access")
     args = parser.parse_args()
-    token, chat_id = read_credentials()
-    state = load_state()
-    if args.test:
-        label = "Ежедневная сводка" if args.test == "daily" else "Уведомление о сбросе"
-        if args.test == "daily":
-            snapshot, errors = fetch_sources()
-            checked = utcnow().isoformat()
-            send("[ТЕСТ] " + report(snapshot, errors, checked), token, chat_id)
-        else:
-            send(f"[ТЕСТ] {label}. Тестовые данные, реального сброса не подтверждает.\n"
-                 f"Проверено: {shown_time(utcnow().isoformat())}\nИсточники: " +
-                 " | ".join(SOURCES.values()), token, chat_id)
+    if args.monitor_only:
+        with exclusive_state(STATE):
+            data, errors = fetch_sources()
+            save_state({"snapshot": data, "errors": errors, "last_check": utcnow().isoformat()}, STATE)
+        print("Public source check complete; Telegram delivery disabled")
         return
-    while True:
+    token, chat_id = read_credentials()
+    if args.test:
         try:
-            cycle(state, token, chat_id)
-            poll_commands(state, token, chat_id)
-            save_state(state)
+            if args.test == "daily":
+                snapshot, errors = fetch_sources()
+                checked = utcnow().isoformat()
+                # The demonstration contains public data only. Scheduled reports use the authenticated limits.
+                send("<i>ТЕСТ · демонстрация оформления. Личные лимиты в тесте скрыты.</i>\n\n" +
+                     report(snapshot, errors, checked, {"test_hidden": True}), token, chat_id)
+            else:
+                send("<b>ТЕСТ · Уведомление о сбросе</b>\nТестовое сообщение, реальный сброс не подтверждает.\n"
+                     f"Проверено: {shown_time(utcnow().isoformat())}", token, chat_id)
         except Exception as exc:
-            # Never log exception text: HTTP errors may contain a bot token URL.
-            LOG.warning("monitor cycle failed: %s", type(exc).__name__)
-        if args.once:
-            break
-        time.sleep(300 + random.uniform(0, 5))
+            # No URL or credential-containing exception text reaches the shell.
+            raise SystemExit(f"Test delivery failed: {type(exc).__name__}") from None
+        print("Telegram accepted test message")
+        return
+    try:
+        with exclusive_state(STATE):
+            state = load_state()
+            while True:
+                try:
+                    # At 11:00 send the latest measured snapshot immediately, before network polling.
+                    maybe_send_daily(state, token, chat_id, utcnow(), STATE)
+                    cycle(state, token, chat_id)
+                    poll_commands(state, token, chat_id)
+                    save_state(state)
+                except Exception as exc:
+                    # Never log exception text: HTTP errors can contain the bot token URL.
+                    LOG.warning("monitor cycle failed: %s", type(exc).__name__)
+                if args.once:
+                    break
+                time.sleep(seconds_to_next_check(utcnow()))
+    except BlockingIOError:
+        LOG.info("monitor already running for this state")
 
 
 if __name__ == "__main__":
